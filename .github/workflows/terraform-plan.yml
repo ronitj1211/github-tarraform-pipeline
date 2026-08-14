@@ -1,0 +1,240 @@
+name: terraform-plan
+
+# Runs on every PR. Read-only by design: it assumes the per-environment *plan*
+# role, which holds ReadOnlyAccess, so this workflow cannot change infrastructure
+# even if someone edits it in the PR.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "environments/**"
+      - "modules/**"
+      - ".github/workflows/terraform-*.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: terraform-plan-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+env:
+  TF_VERSION: "1.9.8"
+  AWS_REGION: ap-south-1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  validate:
+    name: fmt + validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform validate (all layers)
+        run: |
+          set -euo pipefail
+          for dir in modules/*/ environments/*/ bootstrap/; do
+            echo "::group::$dir"
+            terraform -chdir="$dir" init -backend=false
+            terraform -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+  security-scan:
+    name: security scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: tfsec
+        uses: aquasecurity/tfsec-sarif-action@v0.1.4
+        with:
+          sarif_file: tfsec.sarif
+
+      - name: checkov
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: .
+          framework: terraform
+          quiet: true
+          soft_fail: false
+          output_format: cli,sarif
+          output_file_path: console,checkov.sarif
+
+      - name: Upload tfsec findings
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: tfsec.sarif
+          category: tfsec
+
+      - name: Upload checkov findings
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: checkov.sarif
+          category: checkov
+
+  plan:
+    name: plan (${{ matrix.environment }})
+    needs: validate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - environment: dev
+            role_var: AWS_PLAN_ROLE_ARN_DEV
+          - environment: staging
+            role_var: AWS_PLAN_ROLE_ARN_STAGING
+          - environment: prod
+            role_var: AWS_PLAN_ROLE_ARN_PROD
+    defaults:
+      run:
+        working-directory: environments/${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      # No stored AWS keys anywhere: GitHub mints an OIDC token for this job and
+      # STS exchanges it for credentials that die when the job ends.
+      - name: Assume read-only plan role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars[matrix.role_var] }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gha-plan-${{ matrix.environment }}-${{ github.run_id }}
+
+      - name: terraform init
+        run: terraform init -lock-timeout=5m
+
+      - name: terraform plan
+        id: plan
+        run: |
+          set +e
+          terraform plan \
+            -no-color \
+            -input=false \
+            -lock-timeout=5m \
+            -detailed-exitcode \
+            -out=tfplan
+          code=$?
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          # 0 = no changes, 2 = changes present, anything else = real failure
+          if [ "$code" -eq 1 ]; then exit 1; fi
+          terraform show -no-color tfplan > plan.txt
+          terraform show -json tfplan > plan.json
+          exit 0
+
+      - name: Flag resource destruction
+        id: destroy_check
+        run: |
+          set -euo pipefail
+          destroys=$(jq -r '
+            [.resource_changes[]?
+             | select(.change.actions | index("delete"))
+             | "\(.address) (\(.change.actions | join(",")))"] | .[]' plan.json)
+          count=$(printf '%s' "$destroys" | grep -c . || true)
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          {
+            echo "list<<EOF"
+            printf '%s\n' "$destroys"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$count" -gt 0 ]; then
+            echo "::warning title=Destructive plan (${{ matrix.environment }})::$count resource(s) will be destroyed or replaced"
+          fi
+
+      - name: Comment plan on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          ENVIRONMENT: ${{ matrix.environment }}
+          EXITCODE: ${{ steps.plan.outputs.exitcode }}
+          DESTROY_COUNT: ${{ steps.destroy_check.outputs.count }}
+          DESTROY_LIST: ${{ steps.destroy_check.outputs.list }}
+        with:
+          script: |
+            const fs = require('fs');
+            const env = process.env.ENVIRONMENT;
+            const marker = `<!-- terraform-plan:${env} -->`;
+            const limit = 60000;
+
+            let plan = fs.readFileSync('environments/' + env + '/plan.txt', 'utf8');
+            let truncated = '';
+            if (plan.length > limit) {
+              plan = plan.slice(-limit);
+              truncated = '\n> Output truncated - see the full plan in the job log.\n';
+            }
+
+            const changed = process.env.EXITCODE === '2';
+            const destroys = parseInt(process.env.DESTROY_COUNT || '0', 10);
+            const heading = changed
+              ? `### Terraform plan - \`${env}\``
+              : `### Terraform plan - \`${env}\`: no changes`;
+
+            const destroyBlock = destroys > 0
+              ? `\n> **${destroys} resource(s) will be destroyed or replaced.** Review carefully before approving.\n\`\`\`\n${process.env.DESTROY_LIST}\n\`\`\`\n`
+              : '';
+
+            const body = [
+              marker,
+              heading,
+              destroyBlock,
+              truncated,
+              '<details><summary>Show plan</summary>\n',
+              '```terraform',
+              plan,
+              '```',
+              '\n</details>',
+              `\n_Plan by @${context.actor} for commit ${context.sha.slice(0, 7)}._`,
+            ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              ...context.repo,
+              issue_number: context.issue.number,
+              per_page: 100,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                ...context.repo, comment_id: existing.id, body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                ...context.repo, issue_number: context.issue.number, body,
+              });
+            }
+
+      # The plan file is an input to apply-time review, not an artifact to reuse:
+      # apply re-plans against fresh state. Kept short for auditing only.
+      - name: Upload plan
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: plan-${{ matrix.environment }}
+          path: |
+            environments/${{ matrix.environment }}/plan.txt
+            environments/${{ matrix.environment }}/plan.json
+          retention-days: 5

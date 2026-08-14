@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Bootstrap for Ubuntu ${ubuntu_version} LTS. Runs once, on first boot.
+set -euo pipefail
+
+exec > >(tee /var/log/bootstrap.log | logger -t bootstrap -s 2>/dev/console) 2>&1
+
+echo "[bootstrap] host=${hostname} env=${environment} started"
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get upgrade -y
+
+apt-get install -y \
+  unattended-upgrades \
+  ca-certificates \
+  curl \
+  jq \
+  awscli \
+  chrony
+
+hostnamectl set-hostname "${hostname}"
+
+# SSM Agent ships with Canonical's AMI as a snap. Make sure it is running -
+# without it the instance is unreachable, because there is no SSH key.
+if snap list amazon-ssm-agent >/dev/null 2>&1; then
+  snap start amazon-ssm-agent || true
+else
+  snap install amazon-ssm-agent --classic
+  snap start amazon-ssm-agent
+fi
+
+# CloudWatch agent: ships logs and memory/disk metrics that EC2 does not emit natively.
+CW_DEB="/tmp/amazon-cloudwatch-agent.deb"
+curl -fsSL -o "$CW_DEB" \
+  "https://s3.amazonaws.com/amazoncloudwatch-agent/ubuntu/${cw_arch}/latest/amazon-cloudwatch-agent.deb"
+dpkg -i -E "$CW_DEB"
+
+cat >/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CWCONFIG'
+{
+  "agent": { "metrics_collection_interval": 60, "run_as_user": "root" },
+  "metrics": {
+    "namespace": "Zayment/EC2",
+    "append_dimensions": { "InstanceId": "$${aws:InstanceId}" },
+    "metrics_collected": {
+      "mem": { "measurement": ["mem_used_percent"] },
+      "disk": { "measurement": ["used_percent"], "resources": ["/"] }
+    }
+  },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/log/syslog",
+            "log_group_name": "LOG_GROUP_NAME",
+            "log_stream_name": "{instance_id}/syslog"
+          },
+          {
+            "file_path": "/var/log/bootstrap.log",
+            "log_group_name": "LOG_GROUP_NAME",
+            "log_stream_name": "{instance_id}/bootstrap"
+          }
+        ]
+      }
+    }
+  }
+}
+CWCONFIG
+
+sed -i "s|LOG_GROUP_NAME|${log_group_name}|g" \
+  /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+  -a fetch-config -m ec2 -s \
+  -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+# Security updates applied automatically; reboots stay a human decision.
+cat >/etc/apt/apt.conf.d/20auto-upgrades <<'AUTOUPGRADE'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+AUTOUPGRADE
+
+echo "[bootstrap] complete"

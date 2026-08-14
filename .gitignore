@@ -1,0 +1,43 @@
+# Local .terraform directories and lock artifacts
+**/.terraform/*
+.terraform.lock.hcl.bak
+
+# State files must NEVER be committed - they live in S3
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+state-backup.json
+
+# Crash logs
+crash.log
+crash.*.log
+
+# Plan output files (may contain secrets)
+*.tfplan
+*.tfplan.*
+plan.txt
+plan.json
+
+# Variable files that may contain secrets.
+# NOTE: environments/<env>/terraform.tfvars IS committed on purpose - it holds
+# non-secret sizing/config only. Secrets come from AWS Secrets Manager / SSM.
+*.auto.tfvars
+secrets.tfvars
+*.tfvars.json
+
+# CLI config
+.terraformrc
+terraform.rc
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Tooling output
+tfsec-results.*
+checkov-results.*
+.infracost/
+
+# Lock files belong to root configurations only; modules are consumed, not initialised.
+modules/*/.terraform.lock.hcl

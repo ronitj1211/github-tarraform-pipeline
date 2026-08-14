@@ -1,0 +1,7 @@
+# Every infra change needs a platform review before it can merge.
+*                       @zayment-org/platform-engineering
+
+# Production and the credential/state layer need the infra leads specifically.
+/environments/prod/     @zayment-org/infra-leads
+/bootstrap/             @zayment-org/infra-leads
+/.github/workflows/     @zayment-org/infra-leads

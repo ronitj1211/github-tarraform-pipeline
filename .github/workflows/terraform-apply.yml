@@ -1,0 +1,79 @@
+name: terraform-apply
+
+# Runs only on merge to main. dev and staging apply automatically; prod waits on
+# the required reviewers configured on the "prod" GitHub Environment.
+#
+# Each job assumes its environment's *apply* role, whose trust policy only
+# accepts a token carrying `environment:<env>`. GitHub mints that claim only for
+# a job that declares the environment - so the approval gate is enforced by AWS,
+# not just by GitHub's UI.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "environments/**"
+      - "modules/**"
+      - ".github/workflows/terraform-apply.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to apply
+        required: true
+        type: choice
+        options: [dev, staging, prod]
+
+# Never let two applies race. The DynamoDB lock is the last line of defence;
+# this stops the queue before it gets there.
+concurrency:
+  group: terraform-apply
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  TF_VERSION: "1.9.8"
+  AWS_REGION: ap-south-1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  dev:
+    if: github.event_name == 'push' || inputs.environment == 'dev'
+    name: apply dev
+    uses: ./.github/workflows/terraform-apply-reusable.yml
+    with:
+      environment: dev
+      aws_region: ap-south-1
+      terraform_version: "1.9.8"
+    secrets: inherit
+
+  staging:
+    if: |
+      always() &&
+      (github.event_name == 'push' && needs.dev.result == 'success' ||
+       inputs.environment == 'staging')
+    name: apply staging
+    needs: [dev]
+    uses: ./.github/workflows/terraform-apply-reusable.yml
+    with:
+      environment: staging
+      aws_region: ap-south-1
+      terraform_version: "1.9.8"
+    secrets: inherit
+
+  prod:
+    if: |
+      always() &&
+      (github.event_name == 'push' && needs.staging.result == 'success' ||
+       inputs.environment == 'prod')
+    name: apply prod
+    needs: [staging]
+    uses: ./.github/workflows/terraform-apply-reusable.yml
+    with:
+      environment: prod
+      aws_region: ap-south-1
+      terraform_version: "1.9.8"
+    secrets: inherit

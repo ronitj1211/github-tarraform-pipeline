@@ -1,0 +1,123 @@
+name: terraform-apply-env
+
+# Applies one environment. Called by terraform-apply.yml once per environment so
+# the gating, credentials and notification logic exist in exactly one place.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Environment name, matching environments/<name>/
+        required: true
+        type: string
+      aws_region:
+        required: false
+        type: string
+        default: ap-south-1
+      terraform_version:
+        required: false
+        type: string
+        default: "1.9.8"
+    secrets:
+      SLACK_WEBHOOK_URL:
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  apply:
+    name: apply ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+
+    # This is the manual gate. Required reviewers on the prod environment pause
+    # the job here until a human approves it in the Actions tab.
+    environment:
+      name: ${{ inputs.environment }}
+
+    defaults:
+      run:
+        working-directory: environments/${{ inputs.environment }}
+
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      # Lifted to job level so the notify step's `if` can test it - the secrets
+      # context is not readable from a step-level conditional.
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Assume apply role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: gha-apply-${{ inputs.environment }}-${{ github.run_id }}
+
+      - name: Confirm target account
+        run: aws sts get-caller-identity
+
+      - name: terraform init
+        run: terraform init -lock-timeout=10m
+
+      # Plan and apply in the same job against the same lock: apply executes the
+      # exact plan file that was just produced, so nothing can drift in between.
+      - name: terraform plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -no-color -lock-timeout=10m -detailed-exitcode -out=tfplan
+          code=$?
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 1 ]; then exit 1; fi
+          terraform show -no-color tfplan > plan.txt
+          exit 0
+
+      - name: Plan summary
+        run: |
+          {
+            echo "## Plan for \`${{ inputs.environment }}\`"
+            if [ "${{ steps.plan.outputs.exitcode }}" = "0" ]; then
+              echo "No changes."
+            else
+              echo '<details><summary>Show plan</summary>'
+              echo
+              echo '```terraform'
+              tail -c 60000 plan.txt
+              echo '```'
+              echo '</details>'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: terraform apply
+        if: steps.plan.outputs.exitcode == '2'
+        run: terraform apply -no-color -lock-timeout=10m -auto-approve tfplan
+
+      - name: Capture outputs
+        if: steps.plan.outputs.exitcode == '2'
+        run: |
+          {
+            echo "## Outputs - \`${{ inputs.environment }}\`"
+            echo '```json'
+            terraform output -json | jq 'with_entries(.value |= .value)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Notify Slack
+        if: always() && env.SLACK_WEBHOOK_URL != ''
+        env:
+          STATUS: ${{ job.status }}
+        run: |
+          changed=$([ "${{ steps.plan.outputs.exitcode }}" = "2" ] && echo "applied changes" || echo "no changes")
+          payload=$(jq -n \
+            --arg text "Terraform *${{ inputs.environment }}*: ${STATUS} (${changed}) - by ${{ github.actor }} on \`${GITHUB_SHA:0:7}\` <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|view run>" \
+            '{text: $text}')
+          curl -sS -X POST -H 'Content-Type: application/json' -d "$payload" "$SLACK_WEBHOOK_URL"
