@@ -35,6 +35,8 @@ Every infra change is reviewed, planned, approved and auditable before it touche
 │   ├── dev/                  # main.tf, backend.tf, providers.tf, variables.tf, terraform.tfvars
 │   ├── staging/
 │   └── prod/
+├── docs/
+│   └── connection-flow.md    # push → notification → state selection → AWS auth, traced end to end
 ├── Makefile
 ├── .tflint.hcl
 └── .gitignore
@@ -111,6 +113,8 @@ Slack notification with actor, environment and result
 8. **Notification** — success or failure goes to Slack with the actor and environment.
 
 Apply always **re-plans against fresh state and applies that exact plan file** in the same job, holding the same lock. A stale plan from the PR is never applied.
+
+> For the mechanics underneath this diagram — how GitHub emits the event, how the state file is selected and locked, and how the OIDC token becomes AWS credentials — see **[docs/connection-flow.md](docs/connection-flow.md)**.
 
 ## 3. Managing different environments
 
