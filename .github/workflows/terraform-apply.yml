@@ -1,79 +1,67 @@
 name: terraform-apply
 
-# Runs only on merge to main. dev and staging apply automatically; prod waits on
-# the required reviewers configured on the "prod" GitHub Environment.
+# One long-lived branch per environment. A merge into an environment branch
+# applies that environment, and nothing else:
 #
-# Each job assumes its environment's *apply* role, whose trust policy only
-# accepts a token carrying `environment:<env>`. GitHub mints that claim only for
-# a job that declares the environment - so the approval gate is enforced by AWS,
-# not just by GitHub's UI.
+#   merge into dev      → applies environments/dev
+#   merge into staging  → applies environments/staging
+#   merge into main     → applies environments/prod  (manual approval gate)
+#
+# Changes travel forward only: feature → dev → staging → main. Promotion is a PR
+# between environment branches, so the plan for the next environment is reviewed
+# before it is applied there.
 
 on:
   push:
-    branches: [main]
+    branches: [dev, staging, main]
     paths:
       - "environments/**"
       - "modules/**"
-      - ".github/workflows/terraform-apply.yml"
+      - ".github/workflows/terraform-apply*.yml"
   workflow_dispatch:
-    inputs:
-      environment:
-        description: Environment to apply
-        required: true
-        type: choice
-        options: [dev, staging, prod]
 
-# Never let two applies race. The DynamoDB lock is the last line of defence;
-# this stops the queue before it gets there.
+# Grouped per branch, not globally: each environment has its own state file and
+# its own lock, so a dev apply has no reason to queue behind a prod apply.
 concurrency:
-  group: terraform-apply
+  group: terraform-apply-${{ github.ref_name }}
   cancel-in-progress: false
 
 permissions:
   contents: read
   id-token: write
 
-env:
-  TF_VERSION: "1.9.8"
-  AWS_REGION: ap-south-1
-  TF_IN_AUTOMATION: "true"
-  TF_INPUT: "false"
-
 jobs:
-  dev:
-    if: github.event_name == 'push' || inputs.environment == 'dev'
-    name: apply dev
-    uses: ./.github/workflows/terraform-apply-reusable.yml
-    with:
-      environment: dev
-      aws_region: ap-south-1
-      terraform_version: "1.9.8"
-    secrets: inherit
+  # Branch → environment. The same mapping exists in terraform-plan.yml.
+  resolve:
+    name: resolve environment
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.map.outputs.environment }}
+    steps:
+      - name: Map branch to environment
+        id: map
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          case "$BRANCH" in
+            dev)     environment=dev ;;
+            staging) environment=staging ;;
+            main)    environment=prod ;;
+            *)
+              echo "::error title=Unmapped branch::No environment is mapped to '$BRANCH'."
+              exit 1
+              ;;
+          esac
+          echo "environment=$environment" >> "$GITHUB_OUTPUT"
+          echo "Branch \`$BRANCH\` applies **environments/$environment**" >> "$GITHUB_STEP_SUMMARY"
 
-  staging:
-    if: |
-      always() &&
-      (github.event_name == 'push' && needs.dev.result == 'success' ||
-       inputs.environment == 'staging')
-    name: apply staging
-    needs: [dev]
+  apply:
+    name: apply
+    needs: [resolve]
     uses: ./.github/workflows/terraform-apply-reusable.yml
     with:
-      environment: staging
-      aws_region: ap-south-1
-      terraform_version: "1.9.8"
-    secrets: inherit
-
-  prod:
-    if: |
-      always() &&
-      (github.event_name == 'push' && needs.staging.result == 'success' ||
-       inputs.environment == 'prod')
-    name: apply prod
-    needs: [staging]
-    uses: ./.github/workflows/terraform-apply-reusable.yml
-    with:
-      environment: prod
+      environment: ${{ needs.resolve.outputs.environment }}
       aws_region: ap-south-1
       terraform_version: "1.9.8"
     secrets: inherit

@@ -23,6 +23,19 @@ data "aws_iam_policy_document" "assume_role" {
       variable = "token.actions.githubusercontent.com:sub"
       values   = var.allowed_subjects
     }
+
+    # Second, independent pin on the branch. With one environment per branch this
+    # is what stops a job that legitimately reached `environment: prod` from
+    # having been triggered by a push to some other branch.
+    dynamic "condition" {
+      for_each = length(var.allowed_refs) > 0 ? [1] : []
+
+      content {
+        test     = "StringLike"
+        variable = "token.actions.githubusercontent.com:ref"
+        values   = var.allowed_refs
+      }
+    }
   }
 }
 

@@ -38,6 +38,25 @@ variable "environments" {
   default     = ["dev", "staging", "prod"]
 }
 
+variable "environment_branches" {
+  description = <<-EOT
+    Long-lived branch that owns each environment. A merge into the branch applies
+    that environment, and the environment's apply role is pinned to it.
+
+    Must match the branch → environment mapping in .github/workflows/terraform-plan.yml
+    and terraform-apply.yml. Environments absent from this map default to a branch
+    of the same name.
+  EOT
+
+  type = map(string)
+
+  default = {
+    dev     = "dev"
+    staging = "staging"
+    prod    = "main"
+  }
+}
+
 variable "noncurrent_version_retention_days" {
   description = "How long superseded state versions are kept before expiring. This is the state rollback window."
   type        = number

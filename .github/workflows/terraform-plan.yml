@@ -1,12 +1,18 @@
 name: terraform-plan
 
-# Runs on every PR. Read-only by design: it assumes the per-environment *plan*
-# role, which holds ReadOnlyAccess, so this workflow cannot change infrastructure
-# even if someone edits it in the PR.
+# Runs on every PR. The environment is derived from the branch the PR targets:
+#
+#   PR into dev      → plans environments/dev
+#   PR into staging  → plans environments/staging
+#   PR into main     → plans environments/prod
+#
+# Read-only by design: it assumes the target environment's *plan* role, which
+# holds ReadOnlyAccess, so this workflow cannot change infrastructure even if
+# someone edits it in the PR.
 
 on:
   pull_request:
-    branches: [main]
+    branches: [dev, staging, main]
     paths:
       - "environments/**"
       - "modules/**"
@@ -29,6 +35,44 @@ env:
   TF_INPUT: "false"
 
 jobs:
+  # Branch → environment is resolved once, here, and consumed by every job below.
+  # The same mapping exists in terraform-apply.yml; keep the two in step.
+  resolve:
+    name: resolve target environment
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.map.outputs.environment }}
+      plan_role_arn: ${{ steps.map.outputs.plan_role_arn }}
+    steps:
+      - name: Map branch to environment
+        id: map
+        env:
+          # base_ref is the branch a PR targets; ref_name covers manual dispatch.
+          TARGET_BRANCH: ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
+          ROLE_DEV: ${{ vars.AWS_PLAN_ROLE_ARN_DEV }}
+          ROLE_STAGING: ${{ vars.AWS_PLAN_ROLE_ARN_STAGING }}
+          ROLE_PROD: ${{ vars.AWS_PLAN_ROLE_ARN_PROD }}
+        run: |
+          set -euo pipefail
+          case "$TARGET_BRANCH" in
+            dev)     environment=dev;     role="$ROLE_DEV" ;;
+            staging) environment=staging; role="$ROLE_STAGING" ;;
+            main)    environment=prod;    role="$ROLE_PROD" ;;
+            *)
+              echo "::error title=Unmapped branch::No environment is mapped to '$TARGET_BRANCH'. Target dev, staging or main."
+              exit 1
+              ;;
+          esac
+
+          if [ -z "$role" ]; then
+            echo "::error title=Missing configuration::The plan role variable for $environment is not set. See bootstrap/README.md."
+            exit 1
+          fi
+
+          echo "environment=$environment" >> "$GITHUB_OUTPUT"
+          echo "plan_role_arn=$role" >> "$GITHUB_OUTPUT"
+          echo "Branch \`$TARGET_BRANCH\` targets **environments/$environment**" >> "$GITHUB_STEP_SUMMARY"
+
   validate:
     name: fmt + validate
     runs-on: ubuntu-latest
@@ -43,6 +87,8 @@ jobs:
       - name: terraform fmt
         run: terraform fmt -check -recursive -diff
 
+      # Every layer is validated, not just the targeted one: a module edit made on
+      # the dev branch will eventually reach prod, so it has to compile everywhere.
       - name: terraform validate (all layers)
         run: |
           set -euo pipefail
@@ -92,22 +138,12 @@ jobs:
           category: checkov
 
   plan:
-    name: plan (${{ matrix.environment }})
-    needs: validate
+    name: plan (${{ needs.resolve.outputs.environment }})
+    needs: [resolve, validate]
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - environment: dev
-            role_var: AWS_PLAN_ROLE_ARN_DEV
-          - environment: staging
-            role_var: AWS_PLAN_ROLE_ARN_STAGING
-          - environment: prod
-            role_var: AWS_PLAN_ROLE_ARN_PROD
     defaults:
       run:
-        working-directory: environments/${{ matrix.environment }}
+        working-directory: environments/${{ needs.resolve.outputs.environment }}
     steps:
       - uses: actions/checkout@v4
 
@@ -121,9 +157,9 @@ jobs:
       - name: Assume read-only plan role
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars[matrix.role_var] }}
+          role-to-assume: ${{ needs.resolve.outputs.plan_role_arn }}
           aws-region: ${{ env.AWS_REGION }}
-          role-session-name: gha-plan-${{ matrix.environment }}-${{ github.run_id }}
+          role-session-name: gha-plan-${{ needs.resolve.outputs.environment }}-${{ github.run_id }}
 
       - name: terraform init
         run: terraform init -lock-timeout=5m
@@ -162,14 +198,15 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
           if [ "$count" -gt 0 ]; then
-            echo "::warning title=Destructive plan (${{ matrix.environment }})::$count resource(s) will be destroyed or replaced"
+            echo "::warning title=Destructive plan (${{ needs.resolve.outputs.environment }})::$count resource(s) will be destroyed or replaced"
           fi
 
       - name: Comment plan on PR
         if: github.event_name == 'pull_request'
         uses: actions/github-script@v7
         env:
-          ENVIRONMENT: ${{ matrix.environment }}
+          ENVIRONMENT: ${{ needs.resolve.outputs.environment }}
+          TARGET_BRANCH: ${{ github.base_ref }}
           EXITCODE: ${{ steps.plan.outputs.exitcode }}
           DESTROY_COUNT: ${{ steps.destroy_check.outputs.count }}
           DESTROY_LIST: ${{ steps.destroy_check.outputs.list }}
@@ -177,6 +214,7 @@ jobs:
           script: |
             const fs = require('fs');
             const env = process.env.ENVIRONMENT;
+            const branch = process.env.TARGET_BRANCH;
             const marker = `<!-- terraform-plan:${env} -->`;
             const limit = 60000;
 
@@ -200,6 +238,7 @@ jobs:
             const body = [
               marker,
               heading,
+              `Merging into \`${branch}\` applies to **${env}**.`,
               destroyBlock,
               truncated,
               '<details><summary>Show plan</summary>\n',
@@ -233,8 +272,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: plan-${{ matrix.environment }}
+          name: plan-${{ needs.resolve.outputs.environment }}
           path: |
-            environments/${{ matrix.environment }}/plan.txt
-            environments/${{ matrix.environment }}/plan.json
+            environments/${{ needs.resolve.outputs.environment }}/plan.txt
+            environments/${{ needs.resolve.outputs.environment }}/plan.json
           retention-days: 5

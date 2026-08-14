@@ -12,8 +12,8 @@ Applied **once, by a human**, with elevated credentials. After that it changes r
 | DynamoDB table `zayment-tf-lock` | State locking, PITR enabled, encrypted with the same CMK, `prevent_destroy` |
 | KMS key `alias/zayment-terraform-state` | Encrypts state objects and the lock table |
 | OIDC provider | Trusts `token.actions.githubusercontent.com` for audience `sts.amazonaws.com` |
-| `zayment-gha-terraform-<env>-plan` | Read-only role for PR plans. Trusted from `pull_request` and `main` |
-| `zayment-gha-terraform-<env>-apply` | Write role. Trusted **only** from `environment:<env>`, so the prod gate is enforced in IAM |
+| `zayment-gha-terraform-<env>-plan` | Read-only role for PR plans. Trusted from `pull_request` and from the environment branches (so the drift check can run) |
+| `zayment-gha-terraform-<env>-apply` | Write role. Trusted **only** from `environment:<env>` *and* that environment's branch, so the prod gate is enforced in IAM |
 | `zayment-terraform-provisioning` | The permissions policy, with deny guardrails against privilege escalation |
 
 ## Running it
@@ -33,6 +33,20 @@ Wire the outputs into GitHub as described in `next_steps`, then move this layer 
 # uncomment the backend block in versions.tf
 terraform init -migrate-state
 ```
+
+## Branch mapping
+
+`environment_branches` records which branch owns each environment:
+
+```hcl
+environment_branches = {
+  dev     = "dev"
+  staging = "staging"
+  prod    = "main"
+}
+```
+
+It drives the `ref` pin in each apply role's trust policy. **It must stay in step with the branch → environment `case` statements in `.github/workflows/terraform-plan.yml` and `terraform-apply.yml`** — change one without the other and the affected environment's applies fail at `sts:AssumeRoleWithWebIdentity`.
 
 ## Notes
 

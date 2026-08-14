@@ -1,7 +1,8 @@
 name: terraform-apply-env
 
-# Applies one environment. Called by terraform-apply.yml once per environment so
-# the gating, credentials and notification logic exist in exactly one place.
+# Applies one environment. Called by terraform-apply.yml with the environment
+# resolved from the branch that was pushed, so the gating, credentials and
+# notification logic exist in exactly one place.
 
 on:
   workflow_call:

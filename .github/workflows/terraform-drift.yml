@@ -1,8 +1,13 @@
 name: terraform-drift
 
-# main is supposed to be the truth about what exists in AWS. This job checks that
-# claim every morning by planning against real state with the read-only role, and
-# opens an issue when someone has changed something outside the pipeline.
+# Each environment branch is supposed to be the truth about what exists in AWS.
+# This job checks that claim every morning by planning each environment against
+# real state with its read-only role, and opens an issue when someone has changed
+# something outside the pipeline.
+#
+# It also reports promotion lag - how far staging is behind dev, and main behind
+# staging - because in a branch-per-environment model an unpromoted change is
+# indistinguishable from a change nobody meant to make.
 
 on:
   schedule:
@@ -23,16 +28,23 @@ jobs:
       matrix:
         include:
           - environment: dev
+            branch: dev
             role_var: AWS_PLAN_ROLE_ARN_DEV
           - environment: staging
+            branch: staging
             role_var: AWS_PLAN_ROLE_ARN_STAGING
           - environment: prod
+            branch: main
             role_var: AWS_PLAN_ROLE_ARN_PROD
     defaults:
       run:
         working-directory: environments/${{ matrix.environment }}
     steps:
+      # Each environment is planned from *its own branch* - that is the code
+      # which is supposed to match reality for that environment.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
 
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -64,17 +76,23 @@ jobs:
         uses: actions/github-script@v7
         env:
           ENVIRONMENT: ${{ matrix.environment }}
+          BRANCH: ${{ matrix.branch }}
         with:
           script: |
             const fs = require('fs');
             const env = process.env.ENVIRONMENT;
+            const branch = process.env.BRANCH;
             const title = `Infrastructure drift detected in ${env}`;
             const plan = fs.readFileSync('environments/' + env + '/plan.txt', 'utf8').slice(-50000);
 
             const body = [
-              `A scheduled plan against \`${env}\` is not empty, so real infrastructure no longer matches \`main\`.`,
+              `A scheduled plan of \`environments/${env}\` on branch \`${branch}\` is not empty, so real infrastructure no longer matches the code.`,
               '',
-              'Either someone changed AWS outside the pipeline, or a merged change was never applied.',
+              'Likely causes, in order of probability:',
+              '',
+              `1. A change was merged into \`${branch}\` but the apply failed or was never run.`,
+              '2. Someone changed AWS by hand, outside the pipeline.',
+              `3. A change is sitting unpromoted upstream of \`${branch}\`.`,
               '',
               '<details><summary>Plan</summary>',
               '',
@@ -100,3 +118,39 @@ jobs:
                 ...context.repo, title, body, labels: ['drift', env],
               });
             }
+
+  promotion-status:
+    name: promotion lag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history, so branches can be compared
+
+      - name: Report unpromoted commits
+        run: |
+          set -euo pipefail
+
+          report() {
+            local ahead="$1" behind="$2"
+            if ! git rev-parse --verify "origin/$ahead" >/dev/null 2>&1 \
+               || ! git rev-parse --verify "origin/$behind" >/dev/null 2>&1; then
+              echo "- \`$ahead\` → \`$behind\`: one of the branches does not exist yet" >> "$GITHUB_STEP_SUMMARY"
+              return
+            fi
+
+            local count
+            count=$(git rev-list --count "origin/$behind".."origin/$ahead")
+
+            if [ "$count" -eq 0 ]; then
+              echo "- \`$ahead\` → \`$behind\`: up to date" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- \`$ahead\` → \`$behind\`: **$count commit(s) awaiting promotion**" >> "$GITHUB_STEP_SUMMARY"
+              git log --oneline "origin/$behind".."origin/$ahead" | sed 's/^/    - /' >> "$GITHUB_STEP_SUMMARY"
+              echo "::warning title=Promotion lag::$count commit(s) on $ahead have not reached $behind"
+            fi
+          }
+
+          echo "## Promotion status" >> "$GITHUB_STEP_SUMMARY"
+          report dev staging
+          report staging main

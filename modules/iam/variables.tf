@@ -27,6 +27,20 @@ variable "allowed_subjects" {
   }
 }
 
+variable "allowed_refs" {
+  description = <<-EOT
+    Git refs allowed to assume this role, matched against the token's `ref` claim
+    (e.g. refs/heads/main). Empty places no ref restriction.
+
+    Use this to pin an environment's apply role to its own branch. Leave it empty
+    for roles used by `pull_request` events - their ref claim is
+    refs/pull/<n>/merge, so a branch pattern would never match.
+  EOT
+
+  type    = list(string)
+  default = []
+}
+
 variable "state_bucket_arn" {
   description = "ARN of the S3 bucket holding Terraform state."
   type        = string

@@ -5,24 +5,37 @@ locals {
   account_id = data.aws_caller_identity.current.account_id
   partition  = data.aws_partition.current.partition
 
+  # One long-lived branch per environment: dev → dev, staging → staging,
+  # prod → main. This map is the single source of truth for that mapping on the
+  # AWS side; the workflows carry the same mapping on the GitHub side.
+  environment_branches = {
+    for env in var.environments : env => lookup(var.environment_branches, env, env)
+  }
+
   # Two roles per environment, split by what they are allowed to do:
   #
-  #   plan  - assumable from any PR and from main. Read-only on infrastructure,
-  #           so a workflow edit in an untrusted PR cannot change anything.
-  #   apply - assumable only by a job that declares `environment: <env>`. GitHub
-  #           puts that claim in the token only after the environment's approval
-  #           rules pass, so AWS itself enforces the prod gate.
+  #   plan  - assumable from any PR, and from the environment branches so the
+  #           scheduled drift check can run. Read-only on infrastructure, so a
+  #           workflow edit in an untrusted PR cannot change anything.
+  #   apply - assumable only by a job that declares `environment: <env>` AND was
+  #           triggered on that environment's branch. GitHub puts the environment
+  #           claim in the token only after the environment's approval rules pass,
+  #           so AWS itself enforces the prod gate.
   plan_subjects = {
-    for env in var.environments : env => [
-      "repo:${var.github_repository}:pull_request",
-      "repo:${var.github_repository}:ref:refs/heads/main",
-    ]
+    for env in var.environments : env => concat(
+      ["repo:${var.github_repository}:pull_request"],
+      [for branch in values(local.environment_branches) : "repo:${var.github_repository}:ref:refs/heads/${branch}"],
+    )
   }
 
   apply_subjects = {
     for env in var.environments : env => [
       "repo:${var.github_repository}:environment:${env}",
     ]
+  }
+
+  apply_refs = {
+    for env in var.environments : env => ["refs/heads/${local.environment_branches[env]}"]
   }
 }
 
@@ -431,6 +444,7 @@ module "github_actions_apply_role" {
   name              = "${var.project}-gha-terraform-${each.key}-apply"
   oidc_provider_arn = local.oidc_provider_arn
   allowed_subjects  = local.apply_subjects[each.key]
+  allowed_refs      = local.apply_refs[each.key]
 
   state_bucket_arn   = aws_s3_bucket.state.arn
   state_key_prefixes = ["${each.key}/*"]
